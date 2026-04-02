@@ -1,0 +1,477 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  SES Email Logging Stack
+  - SES Configuration Set
+  - CloudWatch Log Group (full event logs)
+  - SNS Topic for Bounce & Complaint alerts
+  - Kinesis Firehose -> S3 (long-term storage)
+  - IAM Roles for Firehose
+
+# ─────────────────────────────────────────
+# PARAMETERS
+# ─────────────────────────────────────────
+Parameters:
+  ConfigSetName:
+    Type: String
+    Default: ses-logging-config
+    Description: >
+      Attach this name to every SES SendEmail call via ConfigurationSetName parameter
+      or X-SES-CONFIGURATION-SET SMTP header. Emails sent without it will NOT be logged.
+      Alphanumeric and hyphens only, max 64 characters.
+
+  CloudWatchLogGroupName:
+    Type: String
+    Default: /aws/ses/email-events
+    Description: >
+      All SES events (send, delivery, bounce, complaint, open, click) will stream here.
+      Use /aws/ses/<app-name> convention for easy filtering in CloudWatch Logs Insights.
+
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 180, 365, 400, 545, 731, 1827, 3653]
+    Description: >
+      How long CloudWatch keeps SES event logs before auto-deletion.
+      For compliance or audit purposes, use 365+. For debugging only, 30 is sufficient.
+
+  S3BucketName:
+    Type: String
+    Default: ""
+    Description: >
+      Existing S3 bucket to store Firehose archives. Leave empty to auto-create a new
+      bucket named ses-email-logs-<AccountId>-<Region> with versioning and lifecycle rules.
+
+  AlertEmail:
+    Type: String
+    Default: ""
+    Description: >
+      Who gets paged when bounce rate exceeds 5% or complaint rate exceeds 0.1%.
+      These thresholds are AWS limits — breaching them risks SES account suspension.
+      Leave empty to skip (you can add SNS subscriptions manually later).
+
+  EnableFirehose:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >
+      Set to true to archive all SES events to S3 via Kinesis Firehose (GZIP compressed,
+      partitioned by date). Useful for long-term analytics with Athena or S3 Select.
+      Set to false to log to CloudWatch only.
+
+  FirehoseBufferIntervalSeconds:
+    Type: Number
+    Default: 300
+    MinValue: 60
+    MaxValue: 900
+    Description: >
+      Firehose waits this many seconds before flushing events to S3, even if buffer is not full.
+      Lower = more S3 PUT requests (higher cost). Higher = larger delay before files appear in S3.
+
+  FirehoseBufferMB:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    MaxValue: 128
+    Description: >
+      Firehose flushes to S3 when accumulated events reach this size (MB), regardless of interval.
+      Increase if you send high email volume to reduce S3 PUT requests.
+
+# ─────────────────────────────────────────
+# CONDITIONS
+# ─────────────────────────────────────────
+Conditions:
+  CreateS3Bucket: !And
+    - !Equals [!Ref S3BucketName, ""]
+    - !Equals [!Ref EnableFirehose, "true"]
+  UseExistingS3: !And
+    - !Not [!Equals [!Ref S3BucketName, ""]]
+    - !Equals [!Ref EnableFirehose, "true"]
+  FirehoseEnabled: !Equals [!Ref EnableFirehose, "true"]
+  CreateEmailSubscription: !Not [!Equals [!Ref AlertEmail, ""]]
+
+# ─────────────────────────────────────────
+# RESOURCES
+# ─────────────────────────────────────────
+Resources:
+
+  # ── CloudWatch Log Group ──────────────────────────────────────────
+  SESLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Ref CloudWatchLogGroupName
+      RetentionInDays: !Ref LogRetentionDays
+      Tags:
+        - Key: ManagedBy
+          Value: CloudFormation
+        - Key: Purpose
+          Value: SES Email Event Logs
+
+  # ── SNS Topic (Bounce & Complaint Alerts) ────────────────────────
+  SESAlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: ses-bounce-complaint-alerts
+      DisplayName: SES Bounce & Complaint Alerts
+      Tags:
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  SESAlertTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics:
+        - !Ref SESAlertTopic
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowSESPublish
+            Effect: Allow
+            Principal:
+              Service: ses.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref SESAlertTopic
+
+  SESAlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: CreateEmailSubscription
+    Properties:
+      TopicArn: !Ref SESAlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # ── S3 Bucket (created if not provided) ─────────────────────────
+  SESLogsBucket:
+    Type: AWS::S3::Bucket
+    Condition: CreateS3Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "ses-email-logs-${AWS::AccountId}-${AWS::Region}"
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: TransitionToIA
+            Status: Enabled
+            Transitions:
+              - TransitionInDays: 30
+                StorageClass: STANDARD_IA
+              - TransitionInDays: 90
+                StorageClass: GLACIER
+          - Id: ExpireOldLogs
+            Status: Enabled
+            ExpirationInDays: 365
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags:
+        - Key: ManagedBy
+          Value: CloudFormation
+        - Key: Purpose
+          Value: SES Email Logs Archive
+
+  SESLogsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: CreateS3Bucket
+    Properties:
+      Bucket: !Ref SESLogsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowFirehosePut
+            Effect: Allow
+            Principal:
+              Service: firehose.amazonaws.com
+            Action:
+              - s3:AbortMultipartUpload
+              - s3:GetBucketLocation
+              - s3:GetObject
+              - s3:ListBucket
+              - s3:ListBucketMultipartUploads
+              - s3:PutObject
+            Resource:
+              - !Sub "arn:aws:s3:::ses-email-logs-${AWS::AccountId}-${AWS::Region}"
+              - !Sub "arn:aws:s3:::ses-email-logs-${AWS::AccountId}-${AWS::Region}/*"
+
+  # ── IAM Role for Kinesis Firehose ────────────────────────────────
+  FirehoseRole:
+    Type: AWS::IAM::Role
+    Condition: FirehoseEnabled
+    Properties:
+      RoleName: SESFirehoseDeliveryRole
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: firehose.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                sts:ExternalId: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: FirehoseS3Access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:AbortMultipartUpload
+                  - s3:GetBucketLocation
+                  - s3:GetObject
+                  - s3:ListBucket
+                  - s3:ListBucketMultipartUploads
+                  - s3:PutObject
+                Resource:
+                  - !If
+                    - CreateS3Bucket
+                    - !GetAtt SESLogsBucket.Arn
+                    - !Sub "arn:aws:s3:::${S3BucketName}"
+                  - !If
+                    - CreateS3Bucket
+                    - !Sub "${SESLogsBucket.Arn}/*"
+                    - !Sub "arn:aws:s3:::${S3BucketName}/*"
+              - Effect: Allow
+                Action:
+                  - logs:PutLogEvents
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:${CloudWatchLogGroupName}:*"
+      Tags:
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # ── IAM Role for SES -> CloudWatch Logs ─────────────────────────
+  SESCloudWatchRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: SESCloudWatchLogsRole
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ses.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: SESPutLogEvents
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogStreams
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:${CloudWatchLogGroupName}:*"
+      Tags:
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # ── Kinesis Firehose Delivery Stream ─────────────────────────────
+  SESFirehoseStream:
+    Type: AWS::KinesisFirehose::DeliveryStream
+    Condition: FirehoseEnabled
+    DependsOn:
+      - FirehoseRole
+    Properties:
+      DeliveryStreamName: ses-email-events-stream
+      DeliveryStreamType: DirectPut
+      S3DestinationConfiguration:
+        BucketARN: !If
+          - CreateS3Bucket
+          - !GetAtt SESLogsBucket.Arn
+          - !Sub "arn:aws:s3:::${S3BucketName}"
+        RoleARN: !GetAtt FirehoseRole.Arn
+        Prefix: "ses-events/year=!{timestamp:yyyy}/month=!{timestamp:MM}/day=!{timestamp:dd}/"
+        ErrorOutputPrefix: "ses-events-errors/!{firehose:error-output-type}/year=!{timestamp:yyyy}/month=!{timestamp:MM}/day=!{timestamp:dd}/"
+        BufferingHints:
+          IntervalInSeconds: !Ref FirehoseBufferIntervalSeconds
+          SizeInMBs: !Ref FirehoseBufferMB
+        CompressionFormat: GZIP
+        CloudWatchLoggingOptions:
+          Enabled: true
+          LogGroupName: !Ref CloudWatchLogGroupName
+          LogStreamName: firehose-delivery
+      Tags:
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # ── SES Configuration Set ─────────────────────────────────────────
+  SESConfigurationSet:
+    Type: AWS::SES::ConfigurationSet
+    Properties:
+      Name: !Ref ConfigSetName
+      SendingOptions:
+        SendingEnabled: true
+      ReputationOptions:
+        ReputationMetricsEnabled: true
+      TrackingOptions:
+        CustomRedirectDomain: ""
+      SuppressionOptions:
+        SuppressedReasons:
+          - BOUNCE
+          - COMPLAINT
+
+  # ── Event Destination: CloudWatch Logs ───────────────────────────
+  SESEventDestinationCloudWatch:
+    Type: AWS::SES::ConfigurationSetEventDestination
+    DependsOn:
+      - SESConfigurationSet
+      - SESLogGroup
+    Properties:
+      ConfigurationSetName: !Ref ConfigSetName
+      EventDestination:
+        Name: cloudwatch-logs-destination
+        Enabled: true
+        MatchingEventTypes:
+          - send
+          - delivery
+          - bounce
+          - complaint
+          - reject
+          - open
+          - click
+          - renderingFailure
+          - deliveryDelay
+          - subscription
+        CloudWatchDestination:
+          DimensionConfigurations:
+            - DimensionName: ses-event-type
+              DimensionValueSource: emailHeader
+              DefaultDimensionValue: unknown
+
+  # ── Event Destination: SNS (Bounce & Complaint only) ─────────────
+  SESEventDestinationSNS:
+    Type: AWS::SES::ConfigurationSetEventDestination
+    DependsOn:
+      - SESConfigurationSet
+      - SESAlertTopic
+    Properties:
+      ConfigurationSetName: !Ref ConfigSetName
+      EventDestination:
+        Name: sns-bounce-complaint-destination
+        Enabled: true
+        MatchingEventTypes:
+          - bounce
+          - complaint
+        SnsDestination:
+          TopicARN: !Ref SESAlertTopic
+
+  # ── Event Destination: Kinesis Firehose ──────────────────────────
+  SESEventDestinationFirehose:
+    Type: AWS::SES::ConfigurationSetEventDestination
+    Condition: FirehoseEnabled
+    DependsOn:
+      - SESConfigurationSet
+      - SESFirehoseStream
+    Properties:
+      ConfigurationSetName: !Ref ConfigSetName
+      EventDestination:
+        Name: firehose-s3-destination
+        Enabled: true
+        MatchingEventTypes:
+          - send
+          - delivery
+          - bounce
+          - complaint
+          - reject
+          - open
+          - click
+          - renderingFailure
+          - deliveryDelay
+          - subscription
+        KinesisFirehoseDestination:
+          DeliveryStreamARN: !GetAtt SESFirehoseStream.Arn
+          IAMRoleARN: !GetAtt FirehoseRole.Arn
+
+  # ── CloudWatch Alarms ─────────────────────────────────────────────
+  BounceRateAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: SES-HighBounceRate
+      AlarmDescription: >
+        SES bounce count is high. High bounce rates can cause SES account suspension.
+      Namespace: AWS/SES
+      MetricName: Reputation.BounceRate
+      Statistic: Average
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 0.05
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref SESAlertTopic
+      OKActions:
+        - !Ref SESAlertTopic
+
+  ComplaintRateAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: SES-HighComplaintRate
+      AlarmDescription: >
+        SES complaint count is high. High complaint rates can cause SES account suspension.
+      Namespace: AWS/SES
+      MetricName: Reputation.ComplaintRate
+      Statistic: Average
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 0.001
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref SESAlertTopic
+      OKActions:
+        - !Ref SESAlertTopic
+
+# ─────────────────────────────────────────
+# OUTPUTS
+# ─────────────────────────────────────────
+Outputs:
+
+  ConfigurationSetName:
+    Description: >
+      SES Configuration Set name. Use this in your application when sending emails.
+      Add 'ConfigurationSetName' parameter to SendEmail API calls.
+    Value: !Ref ConfigSetName
+    Export:
+      Name: !Sub "${AWS::StackName}-ConfigSetName"
+
+  CloudWatchLogGroupName:
+    Description: CloudWatch Log Group for SES email events
+    Value: !Ref SESLogGroup
+    Export:
+      Name: !Sub "${AWS::StackName}-LogGroupName"
+
+  SNSTopicARN:
+    Description: SNS Topic ARN for Bounce & Complaint alerts
+    Value: !Ref SESAlertTopic
+    Export:
+      Name: !Sub "${AWS::StackName}-SNSTopicARN"
+
+  S3BucketName:
+    Condition: CreateS3Bucket
+    Description: S3 bucket for long-term SES event storage
+    Value: !Ref SESLogsBucket
+    Export:
+      Name: !Sub "${AWS::StackName}-S3BucketName"
+
+  FirehoseStreamName:
+    Condition: FirehoseEnabled
+    Description: Kinesis Firehose delivery stream name
+    Value: !Ref SESFirehoseStream
+    Export:
+      Name: !Sub "${AWS::StackName}-FirehoseStreamName"
+
+  HowToUse:
+    Description: Add this to all SES SendEmail API calls
+    Value: !Sub |
+      AWS SDK: { ConfigurationSetName: "${ConfigSetName}" }
+      SMTP Header: X-SES-CONFIGURATION-SET: ${ConfigSetName}
